@@ -1,4 +1,4 @@
-"""Verify authentication, receipt, and optionally replies for a WeCom test bot."""
+"""Verify authentication, receipt, and sending for a WeCom test bot."""
 
 import argparse
 import asyncio
@@ -32,18 +32,35 @@ def read_credentials():
     return bot_id, secret
 
 
-async def receive_test_message(client, chat_type, reply=False):
-    loop = asyncio.get_running_loop()
-    authenticated = loop.create_future()
-    received = loop.create_future()
-    saw_text = False
-    challenge = f"{secrets.randbelow(1_000_000):06d}"
-    challenge_pattern = re.compile(rf"(?<![0-9]){challenge}(?![0-9])")
+async def connect_test_client(client):
+    authenticated = asyncio.get_running_loop().create_future()
 
     @client.on("authenticated")
     def on_authenticated():
         if not authenticated.done():
             authenticated.set_result(True)
+
+    @client.on("error")
+    @client.on("disconnected")
+    def on_connection_closed(_):
+        if not authenticated.done():
+            authenticated.set_result(False)
+
+    try:
+        await asyncio.wait_for(client.connect(), timeout=15)
+        if await asyncio.wait_for(authenticated, timeout=15):
+            return True
+    except (asyncio.TimeoutError, OSError):
+        pass
+    print("认证未通过。检查机器人是否使用长连接，以及 Bot ID、Secret 和网络。", file=sys.stderr)
+    return False
+
+
+async def receive_test_message(client, chat_type, reply=False, show_group_id=False):
+    received = asyncio.get_running_loop().create_future()
+    saw_text = False
+    challenge = f"{secrets.randbelow(1_000_000):06d}"
+    challenge_pattern = re.compile(rf"(?<![0-9]){challenge}(?![0-9])")
 
     @client.on("message.text")
     def on_text(frame):
@@ -58,18 +75,11 @@ async def receive_test_message(client, chat_type, reply=False):
     @client.on("error")
     @client.on("disconnected")
     def on_connection_closed(_):
-        for result in (authenticated, received):
-            if not result.done():
-                result.set_result(False)
+        if not received.done():
+            received.set_result(False)
 
     try:
-        try:
-            await asyncio.wait_for(client.connect(), timeout=15)
-            connected = await asyncio.wait_for(authenticated, timeout=15)
-        except (asyncio.TimeoutError, OSError):
-            connected = False
-        if not connected:
-            print("认证未通过。检查机器人是否使用长连接，以及 Bot ID、Secret 和网络。", file=sys.stderr)
+        if not await connect_test_client(client):
             return 1
 
         where = "在企微内部测试群里先 @ 机器人，再发送" if chat_type == "group" else "打开企微与机器人的单聊，发送"
@@ -89,6 +99,13 @@ async def receive_test_message(client, chat_type, reply=False):
             return 1
 
         print(f"收到{'群聊' if chat_type == 'group' else '单聊'}测试消息，长连接收消息正常。", flush=True)
+        if show_group_id:
+            chat_id = frame["body"].get("chatid")
+            if not isinstance(chat_id, str) or not chat_id.strip():
+                print("已收到群聊测试消息，但企微回调未提供群 ID。", file=sys.stderr)
+                return 1
+            print("测试群 ID（复制下一行到本机终端）：", flush=True)
+            print(chat_id, flush=True)
         if reply:
             try:
                 await asyncio.wait_for(
@@ -107,10 +124,37 @@ async def receive_test_message(client, chat_type, reply=False):
         client.disconnect()
 
 
+async def push_group_test(client, chat_id):
+    try:
+        if not await connect_test_client(client):
+            return 1
+        payload = {
+            "chat_type": 2,
+            "msgtype": "markdown",
+            "markdown": {"content": "群日报主动推送测试｜收到这条消息即表示机器人可以主动发群消息。"},
+        }
+        try:
+            await asyncio.wait_for(client.send_message(chat_id, payload), timeout=15)
+        except (RuntimeError, OSError, asyncio.TimeoutError) as exc:
+            error_code = re.search(r"\berrcode=(-?\d+)\b", str(exc))
+            if error_code:
+                print(f"企微拒绝主动推送（错误码 {error_code[1]}）。", file=sys.stderr)
+            else:
+                print("主动推送未获确认。请先在测试群核对，再决定是否重试。", file=sys.stderr)
+            return 1
+        print("企微已接受主动推送，请在测试群核对。", flush=True)
+        return 0
+    finally:
+        client.disconnect()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--chat", choices=("single", "group"), default="single")
-    parser.add_argument("--reply", action="store_true", help="收到匹配的测试码后，在同一会话回复一条确认。")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--reply", action="store_true", help="收到匹配的测试码后，在同一会话回复一条确认。")
+    mode.add_argument("--show-group-id", action="store_true", help="收到群聊测试码后，显示测试群 ID。")
+    mode.add_argument("--push-group", action="store_true", help="输入测试群 ID，主动发送一条固定测试消息。")
     args = parser.parse_args()
 
     try:
@@ -120,15 +164,25 @@ def main():
         return 2
     try:
         bot_id, secret = read_credentials()
+        if args.push_group:
+            chat_id = input("测试群 ID（粘贴上一步复制的整行）：").strip()
+            if (not chat_id or not chat_id.isprintable() or chat_id.startswith("group:")
+                    or any(char.isspace() for char in chat_id)):
+                raise ValueError("请输入企微返回的原始群 ID。")
     except KeyboardInterrupt:
         return 130
     except (ValueError, EOFError) as exc:
-        print(str(exc) if isinstance(exc, ValueError) else "未输入测试凭据。", file=sys.stderr)
+        print(str(exc) if isinstance(exc, ValueError) else "输入已结束，请重新运行测试。", file=sys.stderr)
         return 2
     try:
         client = WSClient(WSClientOptions(bot_id=bot_id, secret=secret, logger=QuietLogger(),
                                          max_reconnect_attempts=0))
-        return asyncio.run(receive_test_message(client, args.chat, reply=args.reply))
+        if args.push_group:
+            return asyncio.run(push_group_test(client, chat_id))
+        chat_type = "group" if args.show_group_id else args.chat
+        return asyncio.run(receive_test_message(
+            client, chat_type, reply=args.reply, show_group_id=args.show_group_id,
+        ))
     except KeyboardInterrupt:
         return 130
     except Exception as exc:
