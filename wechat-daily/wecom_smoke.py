@@ -9,6 +9,11 @@ import secrets
 import sys
 from unicodedata import normalize
 
+from daily import Rejected
+
+
+MAX_MARKDOWN_BYTES = 20_480
+
 
 class QuietLogger:
     def debug(self, message, *args):
@@ -124,23 +129,57 @@ async def receive_test_message(client, chat_type, reply=False, show_group_id=Fal
         client.disconnect()
 
 
+def validate_group_id(chat_id):
+    if (not isinstance(chat_id, str) or not chat_id or not chat_id.isprintable()
+            or chat_id.startswith("group:") or any(char.isspace() for char in chat_id)):
+        raise ValueError("请输入企微返回的原始群 ID。")
+
+
+async def send_group_markdown(client, chat_id, message):
+    """Send one message over an authenticated connection and wait for its acknowledgement."""
+    try:
+        validate_group_id(chat_id)
+    except ValueError as exc:
+        raise Rejected(str(exc)) from None
+    if not isinstance(message, str) or not message.strip():
+        raise Rejected("企微群消息不能为空。")
+    try:
+        size = len(message.encode("utf-8"))
+    except UnicodeEncodeError:
+        raise Rejected("企微群消息必须使用 UTF-8 编码。") from None
+    if size > MAX_MARKDOWN_BYTES:
+        raise Rejected(f"企微群消息不能超过 {MAX_MARKDOWN_BYTES} 字节。")
+
+    payload = {"chat_type": 2, "msgtype": "markdown", "markdown": {"content": message}}
+    uncertain = "主动推送未获确认。请先在目标群核对，再决定是否重试。"
+    try:
+        response = await asyncio.wait_for(client.send_message(chat_id, payload), timeout=15)
+    except Exception as exc:
+        # The SDK raises RuntimeError for an explicit negative acknowledgement.
+        error_code = None
+        if isinstance(exc, RuntimeError):
+            error_code = re.match(r"Reply ack error: errcode=(-?[0-9]+), errmsg=", str(exc))
+        if error_code and int(error_code[1]) != 0:
+            raise Rejected(f"企微拒绝主动推送（错误码 {error_code[1]}）。") from None
+        raise RuntimeError(uncertain) from None
+    error_code = response.get("errcode") if isinstance(response, dict) else None
+    if type(error_code) is not int:
+        raise RuntimeError(uncertain)
+    if error_code != 0:
+        raise Rejected(f"企微拒绝主动推送（错误码 {error_code}）。")
+
+
 async def push_group_test(client, chat_id):
     try:
         if not await connect_test_client(client):
             return 1
-        payload = {
-            "chat_type": 2,
-            "msgtype": "markdown",
-            "markdown": {"content": "群日报主动推送测试｜收到这条消息即表示机器人可以主动发群消息。"},
-        }
         try:
-            await asyncio.wait_for(client.send_message(chat_id, payload), timeout=15)
-        except (RuntimeError, OSError, asyncio.TimeoutError) as exc:
-            error_code = re.search(r"\berrcode=(-?\d+)\b", str(exc))
-            if error_code:
-                print(f"企微拒绝主动推送（错误码 {error_code[1]}）。", file=sys.stderr)
-            else:
-                print("主动推送未获确认。请先在测试群核对，再决定是否重试。", file=sys.stderr)
+            await send_group_markdown(client, chat_id, "群日报主动推送测试｜收到这条消息即表示机器人可以主动发群消息。")
+        except Rejected as exc:
+            print(exc, file=sys.stderr)
+            return 1
+        except RuntimeError:
+            print("主动推送未获确认。请先在测试群核对，再决定是否重试。", file=sys.stderr)
             return 1
         print("企微已接受主动推送，请在测试群核对。", flush=True)
         return 0
@@ -166,9 +205,7 @@ def main():
         bot_id, secret = read_credentials()
         if args.push_group:
             chat_id = input("测试群 ID（粘贴上一步复制的整行）：").strip()
-            if (not chat_id or not chat_id.isprintable() or chat_id.startswith("group:")
-                    or any(char.isspace() for char in chat_id)):
-                raise ValueError("请输入企微返回的原始群 ID。")
+            validate_group_id(chat_id)
     except KeyboardInterrupt:
         return 130
     except (ValueError, EOFError) as exc:

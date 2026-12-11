@@ -42,7 +42,7 @@ observed_at 是屏幕首次看到文字的时间，不能当成原消息发送�
 
 
 class Rejected(RuntimeError):
-    """Feishu explicitly declined the request."""
+    """The publisher determined that the message was not accepted."""
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -306,13 +306,15 @@ def delivery_state(db, key):
     return row[0] if row else None
 
 
-def deliver_once(db, key, config, message):
+def deliver_once(db, key, config, message, *, publisher=None):
+    if publisher is None:
+        publisher = post_feishu
     with db:
         reserved = db.execute("INSERT OR IGNORE INTO delivery VALUES (?, 'sending', ?)", (key, int(time.time())))
     if not reserved.rowcount:
         return
     try:
-        post_feishu(config, message)
+        publisher(config, message)
     except Rejected:
         with db:
             db.execute("DELETE FROM delivery WHERE key = ?", (key,))
