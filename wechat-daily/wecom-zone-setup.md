@@ -142,6 +142,6 @@
 2. 运行 `python3 wecom_daily.py init`。准备企业 ID、「消息推送」的 Secret、`program_id`、`model_id`、目标群唯一群名和 LKAI 主动发群消息用的 `chatid`。要重新获取这个 `chatid`，可用 `python3 wecom_smoke.py --show-group-id` 并在目标群完成一次 `@LKAI` 测试。需要飞书推送时，按初始化提示填写飞书群机器人的 Webhook 和签名密钥。初始化会把信息存到本机 `~/.wecom-archive/digest.json`。本机私钥默认读取 `~/.wecom-archive/private.pem`，对应企微后台公钥版本 `1`。公钥版本更新时，要提供对应版本的私钥。
 3. 运行 `python3 wecom_daily.py check` 验证配置。在目标测试群由存档范围内的成员发送两条不带 `@` 的普通工作文本。随后运行 `python3 wecom_daily.py preview`，默认按北京时间预览当天的日报。可用 `--day YYYY-MM-DD` 指定日期。
 4. 核对预览后，运行 `python3 wecom_daily.py send --test` 将当天日报发到配置的测试群并标注为测试。配置了飞书时，同时确认飞书目标群收到了日报。`send` 默认发送上一完整自然日的正式日报，也可用 `--day YYYY-MM-DD` 指定已结束的日期。
-5. 测过预览和发送后，运行 `python3 wecom_daily.py serve`。保持进程运行，默认每天北京时间 `00:10` 处理上一天。配置开机自启前，先核对这台 Mac 上的 Python 环境和凭据路径。
+5. 测过预览和发送后，在常开的 Mac 上运行 `python3 wecom_daily.py install-service`。Mac 用户登录后自动启动，关闭终端也会继续运行。默认每天北京时间 `00:10` 处理上一天。命令会显示运行日志路径。需要在终端观察运行情况时，可在安装前运行 `python3 wecom_daily.py serve`。
 
-测试群和正式工作群分别初始化，使用不同配置路径。用 `python3 wecom_daily.py --config ~/.wecom-archive/work-digest.json init` 新建正式配置，之后运行该配置的 `check`、`preview` 和 `serve` 时沿用相同的 `--config`。若日志显示某渠道送达状态待核对，请在对应群找该日期的日报，避免人工重复发送。
+测试群和正式工作群分别初始化，使用不同配置路径。用 `python3 wecom_daily.py --config ~/.wecom-archive/work-digest.json init` 新建正式配置，之后运行该配置的 `check`、`preview` 和 `install-service` 时沿用相同的 `--config`。若日志显示某渠道送达状态待核对，请在对应群找该日期的日报，避免人工重复发送。

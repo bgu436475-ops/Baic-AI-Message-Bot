@@ -6,15 +6,17 @@ from datetime import datetime, timedelta
 import io
 import json
 from pathlib import Path
+import plistlib
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
 from daily import SHANGHAI, day_window
-from wecom_daily import (decrypt_key, generate_report, locked_state, parse_model_output,
-                         publish_report, sync_archive)
+from wecom_daily import (decrypt_key, generate_report, install_service, locked_state,
+                         parse_model_output, publish_report, sync_archive)
 from wecom_zone import ZoneError
 
 
@@ -107,6 +109,23 @@ class WeComDailyTests(unittest.TestCase):
         self.assertEqual(sender.call_count, 2)
         self.assertIn("日报推送测试", sender.call_args_list[0].args[1])
         self.assertEqual(sender.call_args_list[1].args[1], "日报内容")
+
+    def test_launch_agent_uses_same_python_and_keeps_secrets_out_of_arguments(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            home = Path(scratch)
+            config = home / "digest.json"
+            with (patch("wecom_daily.Path.home", return_value=home),
+                  patch("wecom_daily.sys.platform", "darwin"),
+                  patch("wecom_daily.find_spec", return_value=True),
+                  patch("wecom_daily.subprocess.run", side_effect=[Mock(returncode=1), Mock(returncode=0)]) as ctl,
+                  redirect_stdout(io.StringIO())):
+                install_service(config)
+            plist, = (home / "Library" / "LaunchAgents").glob("*.plist")
+            commands = plistlib.loads(plist.read_bytes())["ProgramArguments"]
+            self.assertEqual(commands[0], sys.executable)
+            self.assertEqual(commands[3:], ["--config", str(config), "serve"])
+            self.assertEqual(plist.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(ctl.call_args.args[0][1], "bootstrap")
 
     @unittest.skipUnless(shutil.which("openssl"), "requires openssl")
     def test_decrypts_a_synthetic_message_key(self):

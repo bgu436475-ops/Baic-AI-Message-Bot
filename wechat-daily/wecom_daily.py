@@ -8,9 +8,11 @@ from datetime import date, datetime, time as clock_time, timedelta
 import fcntl
 from getpass import getpass
 import hashlib
+from importlib.util import find_spec
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import subprocess
 import sys
@@ -111,12 +113,17 @@ def load_config(path):
     return checked_config(config)
 
 
-@contextmanager
-def locked_state(path, config):
+def state_dir(path):
     state = path.with_name(path.name + ".state")
     state.mkdir(mode=0o700, exist_ok=True)
     if state.stat().st_mode & 0o077:
         raise ValueError("存档日报状态目录的权限应为 700。")
+    return state
+
+
+@contextmanager
+def locked_state(path, config):
+    state = state_dir(path)
     with (state / "lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -394,10 +401,55 @@ def serve(path, config):
         time.sleep(30)
 
 
+def install_service(path):
+    if sys.platform != "darwin":
+        raise ValueError("请在运行日报的 Mac 上执行 install-service。")
+    if find_spec("aibot") is None:
+        raise ValueError("请使用已经安装企微机器人 SDK 的 Python 环境。")
+    state = state_dir(path)
+    label = "com.baic.wecom-daily." + hashlib.sha256(os.fsencode(path)).hexdigest()[:12]
+    agents = Path.home() / "Library" / "LaunchAgents"
+    agents.mkdir(parents=True, exist_ok=True)
+    launch_file = agents / f"{label}.plist"
+    domain = f"gui/{os.getuid()}"
+    status = subprocess.run(
+        ["/bin/launchctl", "print", f"{domain}/{label}"],
+        capture_output=True, timeout=15,
+    )
+    if status.returncode == 0:
+        print(f"企微日报后台服务已加载。运行日志在 {state / 'service.log'}")
+        return
+    service = {
+        "Label": label,
+        "ProgramArguments": [sys.executable, "-uB", str(Path(__file__).resolve()),
+                             "--config", str(path), "serve"],
+        "RunAtLoad": True,
+        "KeepAlive": True,
+        "ThrottleInterval": 60,
+        "StandardOutPath": str(state / "service.log"),
+        "StandardErrorPath": str(state / "service.log"),
+    }
+    expected = plistlib.dumps(service)
+    try:
+        with os.fdopen(os.open(launch_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
+                       "wb") as output:
+            output.write(expected)
+    except FileExistsError:
+        if launch_file.read_bytes() != expected:
+            raise ValueError(f"已有不同的启动配置，请核对 {launch_file}。") from None
+    result = subprocess.run(
+        ["/bin/launchctl", "bootstrap", domain, str(launch_file)],
+        capture_output=True, timeout=15,
+    )
+    if result.returncode != 0:
+        raise ValueError(f"后台服务未能加载（退出码 {result.returncode}）。请在已登录的 Mac 用户会话中运行。")
+    print(f"企微日报后台服务已加载。运行日志在 {state / 'service.log'}")
+
+
 def print_error(exc):
     if isinstance(exc, ZoneError):
         print(exc, file=sys.stderr)
-    elif isinstance(exc, (OSError, json.JSONDecodeError)):
+    elif isinstance(exc, (OSError, json.JSONDecodeError, subprocess.SubprocessError)):
         print("本机文件或企微连接打开失败，请核对路径、文件权限和网络。", file=sys.stderr)
     else:
         print(exc, file=sys.stderr)
@@ -407,7 +459,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("init", "check", "serve"):
+    for name in ("init", "check", "serve", "install-service"):
         commands.add_parser(name)
     commands.add_parser("preview").add_argument("--day", type=date.fromisoformat)
     send = commands.add_parser("send")
@@ -420,6 +472,9 @@ def main():
             initialize(path)
             return 0
         config = load_config(path)
+        if args.command == "install-service":
+            install_service(path)
+            return 0
         if args.command == "serve":
             serve(path, config)
             return 0
@@ -447,7 +502,7 @@ def main():
         return 130
     except EOFError:
         print("输入已结束，请重新运行。", file=sys.stderr)
-    except (OSError, ValueError, RuntimeError) as exc:
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         print_error(exc)
     return 1
 
